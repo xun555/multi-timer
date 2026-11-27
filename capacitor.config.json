@@ -9,7 +9,7 @@
   },
   "plugins": {
     "LocalNotifications": {
-      "smallIcon": "ic_launcher",
+      "smallIcon": "ic_stat_timer",
       "iconColor": "#6c5ce7",
       "sound": "default"
     }

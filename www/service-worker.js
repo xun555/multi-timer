@@ -3,7 +3,7 @@
  * 注意：因为这个 SW 完全本地，可以缓存所有资源
  */
 
-const CACHE_NAME = "multi-timer-v1";
+const CACHE_NAME = "multi-timer-v2";
 const ASSETS = [
   "./",
   "./index.html",

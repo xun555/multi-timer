@@ -25,14 +25,29 @@ const NativeTimer = {
             window.Capacitor.isNativePlatform(),
   _plugin: null,
   _channelReady: false,
+  _permNotify: "unknown",
+  _permExact: "unknown",
+  _initialized: false,
+  _tapBound: false,
 
   /** 获取 LocalNotifications 插件 */
   plugin() {
     if (!this.isNative) return null;
-    if (!this._plugin) {
-      this._plugin = window.Capacitor?.Plugins?.LocalNotifications;
+    if (this._plugin) return this._plugin;
+    const Cap = window.Capacitor;
+    let p = Cap && Cap.Plugins ? Cap.Plugins.LocalNotifications : null;
+    if (!p && Cap && typeof Cap.registerPlugin === "function") {
+      try {
+        p = Cap.registerPlugin("LocalNotifications");
+      } catch (e) {}
     }
+    this._plugin = p || null;
     return this._plugin;
+  },
+
+  /** 通知 ID：主提醒 + 30 秒后的二次提醒 */
+  notifIds(task) {
+    return [this.idToInt(task.id), this.idToInt(task.id + "#again")];
   },
 
   /** 把 task.id (字符串) 转成稳定的 32 位 int，作为通知 ID */
@@ -44,80 +59,249 @@ const NativeTimer = {
     return Math.abs(h) % 2147483647;
   },
 
-  /** 初始化：申请权限 + 创建通知渠道 */
+  /** 初始化：检查/申请权限 + 创建通知渠道 + 监听通知点击 */
   async init() {
     if (!this.isNative) return;
     const p = this.plugin();
     if (!p) return;
     try {
-      // 申请通知权限
-      const perm = await p.requestPermissions();
-      console.log("[NativeTimer] 通知权限:", perm.display);
-
-      // 创建通知渠道（Android 8+ 必须）
-      if (!this._channelReady) {
-        await p.createChannel({
-          id: "timer_alert",
-          name: "计时提醒",
-          description: "倒计时结束提醒",
-          importance: 5, // HIGH：会响铃 + 震动 + 弹出
-          visibility: 1, // PUBLIC：锁屏也显示
-          sound: "default",
-          vibration: true,
-          lights: true,
-          lightColor: "#6c5ce7",
-        });
-        this._channelReady = true;
+      // 1) 通知权限（Android 13+ 为运行时权限）
+      let display = "denied";
+      try {
+        const perm = await p.checkPermissions();
+        display = perm ? perm.display : "denied";
+      } catch (e) {}
+      if (display !== "granted") {
+        try {
+          const req = await p.requestPermissions();
+          if (req && req.display) display = req.display;
+        } catch (e) {}
       }
+      this._permNotify = display;
+
+      // 2) 精确闹钟权限（Android 12+，缺少时提醒会被 Doze 大幅延迟）
+      try {
+        const exact = await p.checkExactNotificationSetting();
+        this._permExact = (exact && exact.exact_alarm) || "unknown";
+      } catch (e) {
+        this._permExact = "unknown";
+      }
+
+      await this.ensureChannel();
+      this.bindTap();
+      this._initialized = true;
+      console.log("[NativeTimer] 就绪 通知:", this._permNotify, "精确闹钟:", this._permExact);
+      this.renderStatusBanner();
     } catch (e) {
       console.warn("[NativeTimer] 初始化失败", e);
     }
   },
 
+  /** 创建高优先级通知渠道（响铃 + 震动 + 锁屏显示） */
+  async ensureChannel() {
+    if (this._channelReady) return;
+    const p = this.plugin();
+    if (!p) return;
+    try {
+      await p.createChannel({
+        id: "timer_alert",
+        name: "计时提醒",
+        description: "倒计时结束提醒",
+        importance: 5, // HIGH：响铃 + 震动 + 横幅
+        visibility: 1, // PUBLIC：锁屏也显示
+        sound: "default",
+        vibration: true,
+        lights: true,
+        lightColor: "#6c5ce7",
+      });
+      this._channelReady = true;
+    } catch (e) {
+      // 渠道已存在会抛错，忽略
+      const msg = (e && e.message) || "";
+      if (msg.indexOf("exist") >= 0) this._channelReady = true;
+      else console.warn("[NativeTimer] 创建渠道失败", e);
+    }
+  },
+
+  /** 点击通知 → 停止响铃 */
+  bindTap() {
+    const p = this.plugin();
+    if (!p || this._tapBound) return;
+    this._tapBound = true;
+    try {
+      p.addListener("localNotificationActionPerformed", () => {
+        stopAlarm();
+      });
+    } catch (e) {}
+  },
+
   /**
    * 为倒计时任务调度系统通知。
    * 只在 reverse 模式 + running 状态调用。
+   * 主提醒 + 30 秒后二次提醒，避免单次提示被忽略。
    */
   async schedule(task) {
     if (!this.isNative || task.mode !== "reverse") return;
     const p = this.plugin();
     if (!p) return;
-    if (task.remaining <= 0) return;
+    if (!task.remaining || task.remaining <= 0) return;
+
+    await this.ensureChannel();
 
     try {
+      const ids = this.notifIds(task);
       const fireAt = new Date(Date.now() + task.remaining * 1000);
+      const backupAt = new Date(fireAt.getTime() + 30000);
+      const base = {
+        title: "⏰ " + task.name,
+        body: "时间到！点击打开并停止响铃",
+        channelId: "timer_alert",
+        sound: "default",
+        smallIcon: "ic_stat_timer",
+        ongoing: false,
+        autoCancel: true,
+        extra: { taskId: task.id },
+      };
       await p.schedule({
         notifications: [
-          {
-            id: this.idToInt(task.id),
-            title: "⏰ " + task.name,
-            body: "时间到！",
-            schedule: { at: fireAt, allowWhileIdle: true }, // allowWhileIdle 关键：Doze 模式也触发
-            channelId: "timer_alert",
-            sound: "default",
-            smallIcon: "ic_launcher",
-            largeIcon: "ic_launcher",
-            ongoing: false,
-            autoCancel: true,
-            extra: { taskId: task.id },
-          },
+          Object.assign({}, base, {
+            id: ids[0],
+            schedule: { at: fireAt, allowWhileIdle: true },
+          }),
+          Object.assign({}, base, {
+            id: ids[1],
+            body: "时间到！（再次提醒）",
+            schedule: { at: backupAt, allowWhileIdle: true },
+          }),
         ],
       });
-      console.log("[NativeTimer] 已调度通知", task.name, "触发时间:", fireAt.toLocaleString());
+      console.log("[NativeTimer] 已调度", task.name, "→", fireAt.toLocaleString());
     } catch (e) {
       console.warn("[NativeTimer] 调度失败", e);
+      showToast("系统提醒调度失败，请检查通知/闹钟权限");
     }
   },
 
-  /** 取消任务的通知（暂停/结束/删除/重启时调用） */
+  /** 取消任务的全部通知（暂停/结束/删除/重启时调用） */
   async cancel(task) {
     if (!this.isNative) return;
     const p = this.plugin();
     if (!p) return;
     try {
-      await p.cancel({ notifications: [{ id: this.idToInt(task.id) }] });
+      const list = this.notifIds(task).map((id) => ({ id }));
+      await p.cancel({ notifications: list });
     } catch (e) {
       console.warn("[NativeTimer] 取消失败", e);
+    }
+  },
+
+  /** 只取消二次提醒（前台已响铃时避免 30 秒后重复响） */
+  async cancelBackup(task) {
+    if (!this.isNative) return;
+    const p = this.plugin();
+    if (!p) return;
+    try {
+      await p.cancel({ notifications: [{ id: this.notifIds(task)[1] }] });
+    } catch (e) {}
+  },
+
+  /** 5 秒后发一条测试提醒，用于验证息屏是否响铃 */
+  async scheduleTest() {
+    const p = this.plugin();
+    if (!p) return;
+    await this.ensureChannel();
+    try {
+      await p.schedule({
+        notifications: [
+          {
+            id: this.idToInt("__test__"),
+            title: "🔔 测试提醒",
+            body: "息屏也能听到铃声，说明设置正确",
+            channelId: "timer_alert",
+            sound: "default",
+            smallIcon: "ic_stat_timer",
+            schedule: { at: new Date(Date.now() + 5000), allowWhileIdle: true },
+          },
+        ],
+      });
+    } catch (e) {
+      console.warn("[NativeTimer] 测试提醒失败", e);
+    }
+  },
+
+  /** 重新检查权限（从系统设置返回时调用） */
+  async refreshStatus() {
+    if (!this.isNative) return;
+    const p = this.plugin();
+    if (!p) return;
+    try {
+      const perm = await p.checkPermissions();
+      if (perm && perm.display) this._permNotify = perm.display;
+      try {
+        const exact = await p.checkExactNotificationSetting();
+        if (exact && exact.exact_alarm) this._permExact = exact.exact_alarm;
+      } catch (e) {}
+      if (this._permNotify === "granted") await this.ensureChannel();
+      this.renderStatusBanner();
+    } catch (e) {}
+  },
+
+  /** 顶部权限提示条（仅在权限不足时出现） */
+  renderStatusBanner() {
+    if (!this.isNative) return;
+    const notifyOk = this._permNotify === "granted";
+    const exactOk = this._permExact !== "denied";
+    let el = document.querySelector(".perm-banner");
+    if (notifyOk && exactOk) {
+      if (el) el.remove();
+      return;
+    }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "perm-banner";
+      el.innerHTML = `
+        <span class="pb-text"></span>
+        <button class="pb-test" type="button">测试</button>
+        <button class="pb-action" type="button">开启</button>
+      `;
+      el.querySelector(".pb-test").addEventListener("click", () => {
+        this.scheduleTest();
+        showToast("5 秒后发送测试提醒，请息屏等待");
+      });
+      el.querySelector(".pb-action").addEventListener("click", () => this.fixPermission());
+      const header = document.querySelector(".app-header");
+      if (header && header.parentNode) {
+        header.parentNode.insertBefore(el, header.nextSibling);
+      } else {
+        document.body.appendChild(el);
+      }
+    }
+    el.querySelector(".pb-text").textContent = !notifyOk
+      ? "通知未开启，锁屏不会响铃"
+      : "「闹钟和提醒」未开启，提醒可能延迟";
+  },
+
+  /** 引导用户开启缺失的权限 */
+  async fixPermission() {
+    const p = this.plugin();
+    if (!p) return;
+    try {
+      if (this._permNotify !== "granted") {
+        const res = await p.requestPermissions();
+        if (res && res.display) this._permNotify = res.display;
+        if (this._permNotify === "granted") {
+          await this.ensureChannel();
+          this.renderStatusBanner();
+          return;
+        }
+        showToast("请到 系统设置 → 应用 → 多计时器 → 通知 中允许通知");
+        return;
+      }
+      if (this._permExact === "denied") {
+        await p.changeExactNotificationSetting();
+      }
+    } catch (e) {
+      console.warn("[NativeTimer] 开启权限失败", e);
     }
   },
 };
@@ -370,6 +554,9 @@ function onTaskEnded(task) {
   showNotificationBanner(task.name + " 时间到！");
   showToast("✅ " + task.name + " 已结束");
 
+  // 前台已响铃，取消 30 秒后的二次系统提醒
+  NativeTimer.cancelBackup(task);
+
   // 尝试系统通知（需要权限）
   trySendNotification(task);
 
@@ -420,6 +607,7 @@ function stopAlarm() {
         // 恢复到原倒计时时间
         t.remaining = t.totalSeconds;
       }
+      NativeTimer.cancel(t); // 清掉可能待触发的二次提醒
       renderTask(t);
     }
   });
@@ -1303,6 +1491,8 @@ function init() {
       });
       // 系统在后台会自动释放 WakeLock，回前台需要重新申请
       WakeLock.sync();
+      // 从系统设置返回时，重新检查通知/闹钟权限
+      NativeTimer.refreshStatus();
     }
   });
 }
