@@ -29,6 +29,8 @@ const NativeTimer = {
   _permExact: "unknown",
   _initialized: false,
   _tapBound: false,
+  _alarmPlugin: null,
+  _alarmOk: false,
 
   /** 获取 LocalNotifications 插件 */
   plugin() {
@@ -43,6 +45,21 @@ const NativeTimer = {
     }
     this._plugin = p || null;
     return this._plugin;
+  },
+
+  /** 获取自定义「系统闹钟」插件（最可靠的息屏提醒方式） */
+  pluginAlarm() {
+    if (!this.isNative) return null;
+    if (this._alarmPlugin) return this._alarmPlugin;
+    const Cap = window.Capacitor;
+    let p = Cap && Cap.Plugins ? Cap.Plugins.TimerAlarm : null;
+    if (!p && Cap && typeof Cap.registerPlugin === "function") {
+      try {
+        p = Cap.registerPlugin("TimerAlarm");
+      } catch (e) {}
+    }
+    this._alarmPlugin = p || null;
+    return this._alarmPlugin;
   },
 
   /** 通知 ID：主提醒 + 30 秒后的二次提醒 */
@@ -142,16 +159,44 @@ const NativeTimer = {
    */
   async schedule(task) {
     if (!this.isNative || task.mode !== "reverse") return;
-    const p = this.plugin();
-    if (!p) return;
     if (!task.remaining || task.remaining <= 0) return;
 
+    const ids = this.notifIds(task);
+    const at = Date.now() + task.remaining * 1000;
+
+    // 方案 A（首选）：系统闹钟 —— 息屏、应用被后台限制时也能准时响铃并亮屏
+    const alarm = this.pluginAlarm();
+    if (alarm) {
+      try {
+        await alarm.schedule({
+          id: ids[0],
+          at,
+          title: "⏰ " + task.name,
+          body: "时间到！点按打开并停止响铃",
+        });
+        await alarm.schedule({
+          id: ids[1],
+          at: at + 30000,
+          title: "⏰ " + task.name,
+          body: "时间到！（再次提醒）",
+        });
+        this._alarmOk = true;
+        console.log("[NativeTimer] 系统闹钟已设置", task.name, new Date(at).toLocaleString());
+        return;
+      } catch (e) {
+        this._alarmOk = false;
+        console.warn("[NativeTimer] 系统闹钟失败，回退到本地通知", e);
+      }
+    }
+
+    // 方案 B（回退）：Capacitor 本地通知
+    const p = this.plugin();
+    if (!p) return;
     await this.ensureChannel();
 
     try {
-      const ids = this.notifIds(task);
-      const fireAt = new Date(Date.now() + task.remaining * 1000);
-      const backupAt = new Date(fireAt.getTime() + 30000);
+      const fireAt = new Date(at);
+      const backupAt = new Date(at + 30000);
       const base = {
         title: "⏰ " + task.name,
         body: "时间到！点击打开并停止响铃",
@@ -175,57 +220,94 @@ const NativeTimer = {
           }),
         ],
       });
-      console.log("[NativeTimer] 已调度", task.name, "→", fireAt.toLocaleString());
+      console.log("[NativeTimer] 本地通知已调度", task.name, fireAt.toLocaleString());
     } catch (e) {
       console.warn("[NativeTimer] 调度失败", e);
       showToast("系统提醒调度失败，请检查通知/闹钟权限");
     }
   },
 
-  /** 取消任务的全部通知（暂停/结束/删除/重启时调用） */
+  /** 取消任务的全部提醒（暂停/结束/删除/重启时调用） */
   async cancel(task) {
     if (!this.isNative) return;
+    const ids = this.notifIds(task);
+
+    const alarm = this.pluginAlarm();
+    if (alarm) {
+      for (const id of ids) {
+        try {
+          await alarm.cancel({ id });
+        } catch (e) {}
+      }
+    }
+
     const p = this.plugin();
     if (!p) return;
     try {
-      const list = this.notifIds(task).map((id) => ({ id }));
-      await p.cancel({ notifications: list });
-    } catch (e) {
-      console.warn("[NativeTimer] 取消失败", e);
-    }
+      await p.cancel({ notifications: ids.map((id) => ({ id })) });
+    } catch (e) {}
   },
 
   /** 只取消二次提醒（前台已响铃时避免 30 秒后重复响） */
   async cancelBackup(task) {
     if (!this.isNative) return;
+    const backupId = this.notifIds(task)[1];
+
+    const alarm = this.pluginAlarm();
+    if (alarm) {
+      try {
+        await alarm.cancel({ id: backupId });
+      } catch (e) {}
+    }
+
     const p = this.plugin();
     if (!p) return;
     try {
-      await p.cancel({ notifications: [{ id: this.notifIds(task)[1] }] });
+      await p.cancel({ notifications: [{ id: backupId }] });
     } catch (e) {}
   },
 
   /** 5 秒后发一条测试提醒，用于验证息屏是否响铃 */
   async scheduleTest() {
+    const testId = this.idToInt("__test__");
+    const at = Date.now() + 5000;
+
+    const alarm = this.pluginAlarm();
+    if (alarm) {
+      try {
+        await alarm.schedule({
+          id: testId,
+          at,
+          title: "🔔 测试提醒",
+          body: "息屏也能听到铃声说明设置正确",
+        });
+        return true;
+      } catch (e) {
+        console.warn("[NativeTimer] 系统闹钟测试失败", e);
+      }
+    }
+
     const p = this.plugin();
-    if (!p) return;
+    if (!p) return false;
     await this.ensureChannel();
     try {
       await p.schedule({
         notifications: [
           {
-            id: this.idToInt("__test__"),
+            id: testId,
             title: "🔔 测试提醒",
             body: "息屏也能听到铃声，说明设置正确",
             channelId: "timer_alert",
             sound: "default",
             smallIcon: "ic_stat_timer",
-            schedule: { at: new Date(Date.now() + 5000), allowWhileIdle: true },
+            schedule: { at: new Date(at), allowWhileIdle: true },
           },
         ],
       });
+      return true;
     } catch (e) {
       console.warn("[NativeTimer] 测试提醒失败", e);
+      return false;
     }
   },
 
@@ -1419,6 +1501,68 @@ const GameCalc = (() => {
   return { init };
 })();
 
+// ========== 提醒诊断 ==========
+const Diag = (() => {
+  const modal = $("#diagModal");
+
+  function row(label, value, ok) {
+    const cls = ok === true ? "ok" : ok === false ? "bad" : "";
+    return `<div class="diag-row"><span class="diag-label">${label}</span><span class="diag-value ${cls}">${value}</span></div>`;
+  }
+
+  async function refresh() {
+    const list = $("#diagList");
+    if (!list) return;
+    const native = NativeTimer.isNative;
+
+    if (native) {
+      await NativeTimer.refreshStatus();
+    }
+
+    const notify = NativeTimer._permNotify;
+    const exact = NativeTimer._permExact;
+    const alarm = NativeTimer.pluginAlarm();
+
+    const notifyText = !native ? "网页版" : notify === "granted" ? "已开启" : "未开启";
+    const exactText = !native ? "-" : exact === "granted" ? "已开启" : exact === "denied" ? "未开启" : "未知";
+
+    list.innerHTML =
+      row("运行环境", native ? "安卓 APP" : "浏览器网页", native) +
+      row("通知权限", notifyText, native ? notify === "granted" : null) +
+      row("闹钟和提醒权限", exactText, native ? exact === "granted" : null) +
+      row("系统闹钟模块", native ? (alarm ? "可用" : "不可用") : "-", native ? !!alarm : null);
+  }
+
+  function open() {
+    refresh();
+    modal.classList.add("open");
+  }
+
+  function close() {
+    modal.classList.remove("open");
+  }
+
+  function bind() {
+    const btn = $("#diagBtn");
+    if (btn) btn.addEventListener("click", open);
+    const closeBtn = $("#diagClose");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    const backdrop = $("#diagBackdrop");
+    if (backdrop) backdrop.addEventListener("click", close);
+
+    const test = $("#diagTest");
+    if (test) {
+      test.addEventListener("click", async () => {
+        const ok = await NativeTimer.scheduleTest();
+        showToast(ok ? "5 秒后响铃，请立刻息屏等待" : "当前环境不支持系统提醒");
+        close();
+      });
+    }
+  }
+
+  return { bind };
+})();
+
 // ========== 恢复运行中的计时器 ==========
 function resumeRunningTasks() {
   tasks.forEach((t) => {
@@ -1445,6 +1589,7 @@ function init() {
   initDragSort();
   Pages.bind();
   GameCalc.init();
+  Diag.bind();
   // 原生环境：初始化通知（申请权限 + 建渠道）
   NativeTimer.init().then(() => {
     resumeRunningTasks();

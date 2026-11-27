@@ -20,7 +20,10 @@
   <header class="app-header">
     <div class="header-inner">
       <h1 class="app-title">⏱️ 多计时器 <span class="app-ver">v2.0</span></h1>
-      <span class="app-subtitle" id="taskCount">0 个运行中</span>
+      <div class="header-right">
+        <span class="app-subtitle" id="taskCount">0 个运行中</span>
+        <button class="header-gear" id="diagBtn" type="button" aria-label="提醒设置与测试">⚙</button>
+      </div>
     </div>
     <div class="page-tabs" id="pageTabs">
       <button class="page-tab active" data-page="0" type="button">⏱️ 计时</button>
@@ -147,6 +150,28 @@
       <div class="modal-actions">
         <button class="btn btn-ghost" id="cancelBtn" type="button">取消</button>
         <button class="btn btn-primary" id="confirmBtn" type="button">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =================== 提醒诊断弹窗 =================== -->
+  <div class="modal" id="diagModal">
+    <div class="modal-backdrop" id="diagBackdrop"></div>
+    <div class="modal-sheet">
+      <div class="modal-handle"></div>
+      <h2 class="modal-title">提醒设置</h2>
+
+      <div class="diag-list" id="diagList"></div>
+
+      <div class="diag-tip">
+        如果息屏时不响铃，请在系统设置里开启：<br />
+        ① 自启动　② 省电策略「无限制」　③ 特殊权限「闹钟和提醒」<br />
+        ④ 锁屏「来通知时亮屏」
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="diagClose" type="button">关闭</button>
+        <button class="btn btn-primary" id="diagTest" type="button">发送测试提醒（5 秒）</button>
       </div>
     </div>
   </div>

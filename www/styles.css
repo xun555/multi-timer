@@ -93,6 +93,71 @@ button {
   vertical-align: middle;
 }
 
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.header-gear {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.header-gear:active {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+/* 诊断弹窗 */
+.diag-list {
+  margin-bottom: 14px;
+}
+
+.diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.diag-label {
+  color: var(--text-secondary);
+}
+
+.diag-value {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.diag-value.ok {
+  color: var(--success);
+}
+
+.diag-value.bad {
+  color: var(--danger);
+}
+
+.diag-tip {
+  background: #FEF3C7;
+  color: #92400E;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
 /* 权限提示条 */
 .perm-banner {
   flex: 0 0 auto;
